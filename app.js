@@ -49,13 +49,24 @@ async function explore(home) {
   const query = params.get('q') || '';
   const creator = params.get('creator');
   const assets = await api('/api/assets?' + new URLSearchParams(creator ? {creator,q:query} : {q:query}));
-  const title = creator ? (assets[0]?.name || 'Creator storefront') : 'Explore photography';
+  const profile = creator ? await api('/api/creators/' + encodeURIComponent(creator)) : null;
+  const title = profile ? profile.name : 'Explore photography';
   main.innerHTML = (home ? '<section class="hero"><p class="eyebrow">The creator ownership platform</p><h1>Your content deserves more than likes.</h1><p>Publish protected previews, share your work, and sell licences to the people who want to use it.</p><div class="row"><a class="button" href="/?view=create">Start earning with your content</a><a class="button secondary" href="/?view=explore">Explore photos</a></div></section>'
     : heading(title,creator ? 'Creator storefront' : 'Marketplace')) +
+    (profile ? '<p>' + esc(profile.bio) + '</p>' +
+      (session.user?.id === creator ? link('Edit profile','/?view=profile') :
+        '<form id="follow" class="narrow"><button>' + (profile.following ? 'Unfollow' : 'Follow creator') + '</button>' + status + '</form>') : '') +
     '<section class="section"><div class="split">' + (home ? '<h2>Recently published</h2>' : '') +
     '<form class="search"><input type="hidden" name="view" value="explore">' +
     (creator ? '<input type="hidden" name="creator" value="' + esc(creator) + '">' : '') +
     '<label>Search photos<input name="q" value="' + esc(query) + '"></label><button>Search</button></form></div><div class="section">' + cards(assets) + '</div></section>';
+  const form = main.querySelector('#follow');
+  if (form) submit(form, async () => {
+    if (!session.user) { location.href = loginLink(); return; }
+    await api('/api/creators/' + profile.id + '/follow', {following: !profile.following});
+    await explore(false);
+  });
+
 }
 function auth(register) {
   main.innerHTML = heading(register ? 'Create your account' : 'Welcome back') +
@@ -170,16 +181,62 @@ async function moderation() {
     await moderation();
   });
 }
+async function discovery() {
+  const creators = await api('/api/creators');
+  main.innerHTML = heading('Discover creators') +
+    (creators.length ? '<div class="grid">' + creators.map(creator =>
+      '<article class="card"><h2><a href="/?creator=' + creator.id + '">' + esc(creator.name) +
+      '</a></h2><p>' + esc(creator.bio) + '</p><p>' + creator.assets + ' published</p></article>').join('') + '</div>'
+      : '<p class="notice">Creators appear here after publishing their first photo.</p>');
+}
+async function feed() {
+  if (!requireAccount()) return;
+  const assets = await api('/api/feed');
+  main.innerHTML = heading('Following') + (assets.length ? cards(assets) :
+    '<p class="notice">Follow creators to see their published photos here.</p>') + link('Discover creators','/?view=creators');
+}
+async function profileSettings() {
+  if (!requireAccount()) return;
+  const profile = await api('/api/creators/' + session.user.id);
+  main.innerHTML = heading('Edit profile') + '<form class="narrow"><label>Display name<input name="name" required maxlength="60" value="' +
+    esc(profile.name) + '"></label><label>Bio<textarea name="bio" maxlength="500">' + esc(profile.bio) +
+    '</textarea></label><button>Save profile</button>' + status + '</form>';
+  submit(main.querySelector('form'), async (data,message) => {
+    await api('/api/profile',Object.fromEntries(data));
+    message.textContent = 'Profile saved.';
+  });
+}
+async function staffPage(finance) {
+  const data = await api(finance ? '/api/finance/commissions' : '/api/admin/overview');
+  main.innerHTML = heading(finance ? 'Sandbox commissions' : 'Admin overview') + (finance ?
+    (data.map(entry => '<p class="item">' + esc(entry.purchase) + ' · ' + price(entry.amount) + '</p>').join('') ||
+      '<p class="notice">No sandbox commission entries.</p>') :
+    '<p>Accounts: ' + data.accounts + '</p><p>Published photos: ' + data.published + '</p><p>Open reports: ' + data.openReports + '</p>');
+}
 async function start() {
   session = await api('/api/session');
   const account = document.querySelector('#account');
+  const roles = session.roles || [];
+  const canModerate = roles.includes('ADMIN') || roles.includes('MODERATOR');
+  const canFinance = roles.includes('ADMIN') || roles.includes('FINANCE_ADMIN');
+  document.querySelector('header nav').insertAdjacentHTML('beforeend','<a href="/?view=creators">Creators</a>');
   account.innerHTML = session.user
-    ? '<div class="row">' + (session.admin ? link('Moderation','/?view=moderation') : '') + '<button class="secondary" id="logout">Sign out</button></div>'
+    ? '<details class="account-menu"><summary>Account</summary><div class="row">' + link('Following','/?view=feed') +
+      link('Edit profile','/?view=profile') + link('Check reuse','/?view=reuse') +
+      (canModerate ? link('Moderation','/?view=moderation') : '') +
+      (canFinance ? link('Commissions','/?view=finance') : '') +
+      (roles.includes('ADMIN') ? link('Admin overview','/?view=admin') : '') +
+      '<button class="secondary" id="logout">Sign out</button></div></details>'
     : link('Sign in',loginLink());
   account.querySelector('#logout')?.addEventListener('click',async () => { await api('/api/logout',{}); location.href='/'; });
   if (params.has('asset')) return detail();
   if (params.has('order')) return library();
   switch (params.get('view')) {
+    case 'creators': return discovery();
+    case 'feed': return feed();
+    case 'profile': return profileSettings();
+    case 'admin': return staffPage(false);
+    case 'finance': return staffPage(true);
     case 'explore': return explore(false);
     case 'login': return auth(false);
     case 'register': return auth(true);
