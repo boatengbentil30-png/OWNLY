@@ -89,7 +89,8 @@ function create() {
     '<div class="columns"><label>Personal licence (GHS)<input type="number" min="1" max="10000" step=".01" name="personal" required></label>' +
     '<label>Commercial licence (GHS)<input type="number" min="1" max="10000" step=".01" name="commercial" required></label></div>' +
     '<label class="check"><input type="checkbox" name="rights" value="yes" required>I own this photo or have permission to license it, and have the necessary consent from anyone depicted.</label>' +
-    '<button>Register and publish</button>' + status + '</form>';
+    '<label>Visibility<select name="visibility"><option value="draft">Draft</option><option value="private">Private</option><option value="unlisted">Unlisted</option><option value="public">Public</option></select></label>' +
+    '<button>Register photo</button>' + status + '</form>';
   submit(main.querySelector('form'),async(data,message) => {
     message.textContent = 'Processing your protected preview…';
     const photo = data.get('photo');
@@ -105,7 +106,7 @@ async function detail() {
     '<div class="columns"><div><img class="preview" alt="' + esc(asset.title) + '" src="/api/assets/' + asset.id +
     '/preview"><p class="section">' + esc(asset.description) + '</p><a href="/?creator=' + asset.owner +
     '">' + esc(asset.name) + '</a></div><div><article class="card padded"><h2>Content passport</h2><p class="eyebrow">' +
-    esc(asset.claim) + '</p><p class="digest">' + esc(asset.passport) + '</p><small>SHA-256</small><p class="digest">' + esc(asset.hash) +
+    esc(asset.claim) + ' · ' + asset.likes + ' likes</p><p class="digest">' + esc(asset.passport) + '</p><small>SHA-256</small><p class="digest">' + esc(asset.hash) +
     '</p><p class="muted">Registered ' + esc(asset.created.slice(0,10)) + '. Registration records a creator claim.</p>' +
     '<div class="row"><button id="share">Copy purchase link</button><a class="button secondary" download="ownly-preview.jpg" href="/api/assets/' + asset.id +
     '/preview">Save preview</a></div><p class="status" id="share-message" role="status"></p></article>' +
@@ -114,6 +115,38 @@ async function detail() {
     '</option><option value="commercial">Commercial · ' + price(asset.commercial) + '</option></select></label>' +
     (session.checkout ? '<button>Continue to sandbox checkout</button>' : '<p class="notice">Sandbox checkout is awaiting configuration.</p>') + status + '</form>' +
     '<details class="section"><summary>Report this photo</summary><form id="report"><label>Reason<textarea name="reason" required maxlength="1000"></textarea></label><button>Submit report</button>' + status + '</form></details></div></div>';
+  const owner = asset.owner === session.user?.id;
+  const shared = ['public','unlisted'].includes(asset.visibility);
+  const passport = main.querySelector('.card');
+  if (owner) {
+    const options = ['draft','private','unlisted','public'].map(value =>
+      '<option' + (value === asset.visibility ? ' selected' : '') + '>' + value + '</option>').join('');
+    passport.insertAdjacentHTML('beforeend','<form id="visibility"><label>Visibility<select name="visibility">' +
+      options + '</select></label><button>Save visibility</button>' + status + '</form>');
+    submit(main.querySelector('#visibility'), async(data) => {
+      await api('/api/assets/' + asset.id + '/visibility',{visibility:data.get('visibility')});
+      await detail();
+    });
+  }
+  if (shared && session.user) {
+    for (const kind of ['like','save']) {
+      const active = asset.reactions.includes(kind);
+      const button = document.createElement('button');
+      button.textContent = kind === 'like' ? (active ? 'Unlike' : 'Like') : (active ? 'Remove saved photo' : 'Save photo');
+      button.addEventListener('click', async () => {
+        button.disabled = true;
+        try { await api('/api/assets/' + asset.id + '/reaction',{kind,active:!active}); await detail(); }
+        catch(error) { main.querySelector('#share-message').textContent = error.message; button.disabled = false; }
+      });
+      passport.querySelector('.row').append(button);
+    }
+  }
+  if (!shared) {
+    main.querySelector('#share').remove();
+    main.querySelector('#checkout').remove();
+    main.querySelector('#report').closest('details').remove();
+    return;
+  }
   main.querySelector('#share').onclick = async () => {
     const shareMessage = main.querySelector('#share-message');
     try { await navigator.clipboard.writeText(location.origin + assetLink(asset.id)); shareMessage.textContent = 'Purchase link copied.'; }
@@ -143,7 +176,7 @@ async function library() {
   const {vault,purchases,earnings} = await api('/api/library');
   main.innerHTML = heading('Your library', session.user.kind + ' account') + link('Check photo reuse','/?view=reuse') + (notice ? '<p class="notice" role="status">' + esc(notice) + '</p>' : '') +
     '<div class="grid"><section class="card"><h2>My assets</h2>' +
-    vault.map(asset => '<div class="item">' + (asset.hidden ? esc(asset.title) + ' · Hidden' : '<a href="' + assetLink(asset.id) + '">' + esc(asset.title) + '</a>') + '</div>').join('') +
+    vault.map(asset => '<div class="item">' + (asset.hidden ? esc(asset.title) + ' · Hidden' : '<a href="' + assetLink(asset.id) + '">' + esc(asset.title) + '</a> · ' + esc(asset.visibility)) + '</div>').join('') +
     link('Publish a photo','/?view=create') + '</section><section class="card"><h2>Purchases</h2>' +
     (purchases.map(order => '<div class="item"><strong>' + esc(order.title) + '</strong><p>' + esc(order.kind) + ' · ' + price(order.amount) + '</p><div class="row">' +
     (order.paid ? link('Licence','/api/orders/' + order.id + '/licence') + (order.hidden ? '<span>Download unavailable</span>' : link('Download','/api/orders/' + order.id + '/download'))
@@ -213,6 +246,18 @@ async function staffPage(finance) {
       '<p class="notice">No sandbox commission entries.</p>') :
     '<p>Accounts: ' + data.accounts + '</p><p>Published photos: ' + data.published + '</p><p>Open reports: ' + data.openReports + '</p>');
 }
+async function savedPhotos() {
+  if (!requireAccount()) return;
+  main.innerHTML = heading('Saved photos') + cards(await api('/api/saved'));
+}
+async function adminDetail(section) {
+  const data = await api('/api/admin/' + section);
+  main.innerHTML = section === 'health' ? heading('System health') +
+    '<p>Database: ' + esc(data.database) + '</p><p>Uptime: ' + esc(data.uptimeSeconds) +
+    ' seconds</p><p>Sandbox checkout: ' + (data.checkoutConfigured ? 'Configured' : 'Disabled') + '</p>' :
+    heading('Moderation audit log') + (data.map(entry => '<p class="item">' + esc(entry.created) + ' · ' +
+    esc(entry.action) + ' · ' + esc(entry.title) + '</p>').join('') || '<p class="notice">No moderation actions recorded.</p>');
+}
 async function start() {
   session = await api('/api/session');
   const account = document.querySelector('#account');
@@ -222,10 +267,10 @@ async function start() {
   document.querySelector('header nav').insertAdjacentHTML('beforeend','<a href="/?view=creators">Creators</a>');
   account.innerHTML = session.user
     ? '<details class="account-menu"><summary>Account</summary><div class="row">' + link('Following','/?view=feed') +
-      link('Edit profile','/?view=profile') + link('Check reuse','/?view=reuse') +
+      link('Edit profile','/?view=profile') + link('Saved photos','/?view=saved') + link('Check reuse','/?view=reuse') +
       (canModerate ? link('Moderation','/?view=moderation') : '') +
       (canFinance ? link('Commissions','/?view=finance') : '') +
-      (roles.includes('ADMIN') ? link('Admin overview','/?view=admin') : '') +
+      (roles.includes('ADMIN') ? link('Admin overview','/?view=admin') + link('System health','/?view=health') + link('Audit log','/?view=audit') : '') +
       '<button class="secondary" id="logout">Sign out</button></div></details>'
     : link('Sign in',loginLink());
   account.querySelector('#logout')?.addEventListener('click',async () => { await api('/api/logout',{}); location.href='/'; });
@@ -233,6 +278,9 @@ async function start() {
   if (params.has('order')) return library();
   switch (params.get('view')) {
     case 'creators': return discovery();
+    case 'saved': return savedPhotos();
+    case 'audit': return adminDetail('audit');
+    case 'health': return adminDetail('health');
     case 'feed': return feed();
     case 'profile': return profileSettings();
     case 'admin': return staffPage(false);

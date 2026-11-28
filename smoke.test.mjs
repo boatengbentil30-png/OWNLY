@@ -94,6 +94,28 @@ globalThis.fetch = async (url, options) => {
   assert.equal((await follow(false)).status,200);
   assert.deepEqual(await feed(),[]);
 
+  const changeVisibility = (cookie,visibility) => request(asset+'/visibility',{cookie,json:{visibility}});
+  assert.equal((await changeVisibility(buyer,'private')).status,403);
+  assert.equal((await changeVisibility(creator,'draft')).status,200);
+  assert.equal((await request(asset+'/preview',{cookie:creator})).status,200);
+  assert.equal((await request(asset+'/preview',{cookie:buyer})).status,404);
+  assert.equal((await changeVisibility(creator,'private')).status,200);
+  assert.equal((await request(asset)).status,404);
+  assert.equal((await changeVisibility(creator,'unlisted')).status,200);
+  assert.equal((await request(asset)).status,200);
+  assert.deepEqual(await (await request('/api/assets')).json(),[]);
+  const react = (kind,active) => request(asset+'/reaction',{cookie:buyer,json:{kind,active}});
+  assert.equal((await react('like',true)).status,200);
+  assert.equal((await react('like',true)).status,200);
+  assert.equal((await (await request(asset)).json()).likes,1);
+  assert.equal((await react('save',true)).status,200);
+  assert.deepEqual((await (await request('/api/saved',{cookie:buyer})).json()).map(row=>row.id),[id]);
+  assert.deepEqual(await (await request('/api/saved',{cookie:other})).json(),[]);
+  assert.equal((await changeVisibility(creator,'private')).status,200);
+  assert.deepEqual(await (await request('/api/saved',{cookie:buyer})).json(),[]);
+  assert.equal((await changeVisibility(creator,'public')).status,200);
+  assert.equal((await request('/api/admin/health',{cookie:buyer})).status,403);
+  assert.equal((await request('/api/admin/audit',{cookie:buyer})).status,403);
   const passport = await (await request(asset)).json();
   assert.equal(passport.hash,createHash('sha256').update(photo).digest('hex'));
   assert.equal(passport.claim,'Claim registered');

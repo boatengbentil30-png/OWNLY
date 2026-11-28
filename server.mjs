@@ -22,6 +22,16 @@ CREATE TABLE IF NOT EXISTS moderation(id TEXT PRIMARY KEY,report TEXT REFERENCES
 if (!db.prepare('PRAGMA table_info(users)').all().some(column => column.name === 'kind')) {
   db.exec("ALTER TABLE users ADD COLUMN kind TEXT NOT NULL DEFAULT 'personal' CHECK(kind IN ('personal','business'))");
 }
+if (!db.prepare('PRAGMA table_info(assets)').all().some(column => column.name === 'visibility')) {
+  db.exec("ALTER TABLE assets ADD COLUMN visibility TEXT NOT NULL DEFAULT 'public' CHECK(visibility IN ('public','unlisted','private','draft'))");
+}
+db.exec(`CREATE TABLE IF NOT EXISTS reactions (
+  asset TEXT NOT NULL REFERENCES assets(id), actor TEXT NOT NULL REFERENCES users(id),
+  kind TEXT NOT NULL CHECK(kind IN ('like','save')), PRIMARY KEY(asset, actor, kind)
+);
+CREATE INDEX IF NOT EXISTS reactions_actor ON reactions(actor, kind);
+`);
+const visibilities = ['public','unlisted','private','draft'];
 db.exec('CREATE INDEX IF NOT EXISTS assets_hash_visibility ON assets(hash,hidden)');
 db.exec(`
   CREATE TABLE IF NOT EXISTS profiles(user_id TEXT PRIMARY KEY REFERENCES users(id), bio TEXT NOT NULL);
@@ -41,7 +51,7 @@ const terms = {
   personal: 'Version 1. Perpetual personal and private use by the buyer. Public reposting, commercial use and resale are prohibited.',
   commercial: 'Version 1. Perpetual non-exclusive use by the buyer in its own marketing. Credit the creator. Redistribution as stock and resale are prohibited.'
 };
-const metadata = 'a.id,a.owner,a.title,a.description,a.hash,a.personal,a.commercial,a.created,u.name';
+const metadata = 'a.id,a.owner,a.title,a.description,a.hash,a.personal,a.commercial,a.created,u.name,a.visibility';
 const fail = (status, message) => { throw Object.assign(Error(message), { status }); };
 const requireUser = user => user || fail(401, 'Sign in to continue.');
 const configuredIds = value => new Set((value || '').split(',').map(id => id.trim()).filter(Boolean));
@@ -208,14 +218,14 @@ async function handler(req, res) {
   }
   if (path === '/api/creators' && method === 'GET') {
     return send(res, all(`SELECT u.id,u.name,p.bio,COUNT(a.id) AS assets FROM users u
-      JOIN assets a ON a.owner=u.id AND a.hidden=0 LEFT JOIN profiles p ON p.user_id=u.id
+      JOIN assets a ON a.owner=u.id AND a.hidden=0 AND a.visibility='public' LEFT JOIN profiles p ON p.user_id=u.id
       GROUP BY u.id ORDER BY MAX(a.created) DESC LIMIT 60`));
   }
   const creatorPath = /^\/api\/creators\/([a-f0-9]{32})(?:\/(follow))?$/.exec(path);
   if (creatorPath) {
     const [, creatorId, action] = creatorPath;
     const profile = get(`SELECT u.id,u.name,p.bio FROM users u LEFT JOIN profiles p ON p.user_id=u.id
-      WHERE u.id=? AND (u.id=? OR EXISTS(SELECT 1 FROM assets a WHERE a.owner=u.id AND a.hidden=0))`, creatorId, user?.id ?? null);
+      WHERE u.id=? AND (u.id=? OR EXISTS(SELECT 1 FROM assets a WHERE a.owner=u.id AND a.hidden=0 AND a.visibility='public'))`, creatorId, user?.id ?? null);
     if (!profile) fail(404, 'Creator unavailable.');
     if (!action && method === 'GET') return send(res, {
       ...profile,
@@ -235,15 +245,30 @@ async function handler(req, res) {
   if (path === '/api/feed' && method === 'GET') {
     requireRole(user, 'BUYER');
     return send(res, all(`SELECT ${metadata} FROM assets a JOIN users u ON u.id=a.owner
-      JOIN follows f ON f.creator=a.owner WHERE f.follower=? AND a.hidden=0 ORDER BY a.created DESC LIMIT 60`, user.id));
+      JOIN follows f ON f.creator=a.owner WHERE f.follower=? AND a.hidden=0 AND a.visibility='public' ORDER BY a.created DESC LIMIT 60`, user.id));
   }
   if (path === '/api/admin/overview' && method === 'GET') {
     requireRole(user, 'ADMIN');
     return send(res, {
       accounts: get('SELECT COUNT(*) AS total FROM users').total,
-      published: get('SELECT COUNT(*) AS total FROM assets WHERE hidden=0').total,
+      published: get("SELECT COUNT(*) AS total FROM assets WHERE hidden=0 AND visibility='public'").total,
       openReports: get('SELECT COUNT(*) AS total FROM reports WHERE resolved=0').total
     });
+  }
+  if (path === '/api/saved' && method === 'GET') {
+    requireUser(user);
+    return send(res, all(`SELECT ${metadata} FROM reactions r JOIN assets a ON a.id=r.asset
+      JOIN users u ON u.id=a.owner WHERE r.actor=? AND r.kind='save' AND a.hidden=0
+      AND a.visibility IN ('public','unlisted') ORDER BY a.created DESC LIMIT 60`, user.id));
+  }
+  if (path === '/api/admin/audit' && method === 'GET') {
+    requireRole(user, 'ADMIN');
+    return send(res, all('SELECT m.action,m.created,m.report,a.title FROM moderation m JOIN reports r ON r.id=m.report JOIN assets a ON a.id=r.asset ORDER BY m.created DESC LIMIT 100'));
+  }
+  if (path === '/api/admin/health' && method === 'GET') {
+    requireRole(user, 'ADMIN');
+    get('SELECT 1');
+    return send(res,{ database: 'Reachable', uptimeSeconds: Math.floor(process.uptime()), checkoutConfigured: !!secret });
   }
   if (path === '/api/finance/commissions' && method === 'GET') {
     requireRole(user, 'FINANCE_ADMIN', 'ADMIN');
@@ -254,13 +279,15 @@ async function handler(req, res) {
     const creator = url.searchParams.get('creator');
     const query = field(url.searchParams.get('q'), 100);
     return send(res, all(`SELECT ${metadata} FROM assets a JOIN users u ON u.id=a.owner
-      WHERE a.hidden=0 AND (? IS NULL OR a.owner=?) AND instr(lower(a.title || ' ' || a.description), lower(?))>0
+      WHERE a.hidden=0 AND a.visibility='public' AND (? IS NULL OR a.owner=?) AND instr(lower(a.title || ' ' || a.description), lower(?))>0
       ORDER BY a.created DESC LIMIT 60`, creator, creator, query));
   }
   if (method === 'POST' && path === '/api/assets') {
     requireUser(user);
     attempt('upload:' + user.id, 12);
     if (get('SELECT COUNT(*) AS count FROM assets WHERE owner=?', user.id).count >= 30) fail(409, 'Vault limit reached.');
+    const visibility = url.searchParams.get('visibility') ?? 'public';
+    if (!visibilities.includes(visibility)) fail(400, 'Choose a visibility.');
     const title = field(url.searchParams.get('title'), 100);
     const description = field(url.searchParams.get('description'), 1000);
     const personal = Number(url.searchParams.get('personal'));
@@ -285,15 +312,38 @@ async function handler(req, res) {
       preview = await sharp(data).composite([{input:mark}]).jpeg({quality:75}).toBuffer();
     } catch (error) { if (error.status) throw error; fail(400, 'The image could not be processed.'); }
     const asset = id();
-    run('INSERT INTO assets VALUES(?,?,?,?,?,?,?,?,?,?,?,0)', asset, user.id, title, description, digest, format, raw, preview, personal, commercial, now());
+    run('INSERT INTO assets(id,owner,title,description,hash,format,original,preview,personal,commercial,created,visibility) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)', asset, user.id, title, description, digest, format, raw, preview, personal, commercial, now(), visibility);
     return send(res, { id: asset }, 201);
   }
-  const assetPath = /^\/api\/assets\/([a-f0-9]{32})(?:\/(preview|report|checkout))?$/.exec(path);
+  const assetPath = /^\/api\/assets\/([a-f0-9]{32})(?:\/(preview|report|checkout|visibility|reaction))?$/.exec(path);
   if (assetPath) {
     const [, assetId, action] = assetPath;
     const asset = get(`SELECT ${metadata},a.hidden FROM assets a JOIN users u ON u.id=a.owner WHERE a.id=?`, assetId);
-    if (!asset || asset.hidden) fail(404, 'Asset unavailable.');
-    if (method === 'GET' && !action) return send(res, { ...asset, terms, passport: 'OWN-' + asset.id.toUpperCase(), claim: 'Claim registered' });
+    const owner = !!asset && asset.owner === user?.id;
+    if (!asset || asset.hidden || (!owner && !['public','unlisted'].includes(asset.visibility))) fail(404, 'Asset unavailable.');
+    if (method === 'POST' && action === 'visibility') {
+      requireUser(user);
+      if (!owner) fail(403, 'Only the creator can manage visibility.');
+      const {visibility} = parse(await body(req));
+      if (!visibilities.includes(visibility)) fail(400, 'Choose a visibility.');
+      run('UPDATE assets SET visibility=? WHERE id=? AND owner=?', visibility, assetId, user.id);
+      return send(res, {visibility});
+    }
+    if (method === 'POST' && action === 'reaction') {
+      requireUser(user);
+      if (!['public','unlisted'].includes(asset.visibility)) fail(409, 'Publish this photo first.');
+      attempt('reaction:' + user.id, 60);
+      const {kind, active} = parse(await body(req));
+      if (!['like','save'].includes(kind) || typeof active !== 'boolean') fail(400, 'Invalid reaction.');
+      if (active) run('INSERT OR IGNORE INTO reactions VALUES(?,?,?)',assetId,user.id,kind);
+      else run('DELETE FROM reactions WHERE asset=? AND actor=? AND kind=?',assetId,user.id,kind);
+      return send(res, {active});
+    }
+
+    if (method === 'GET' && !action) return send(res, { ...asset, terms, passport: 'OWN-' + asset.id.toUpperCase(), claim: 'Claim registered',
+      likes: get("SELECT COUNT(*) AS total FROM reactions WHERE asset=? AND kind='like'",assetId).total,
+      reactions: user ? all('SELECT kind FROM reactions WHERE asset=? AND actor=?',assetId,user.id).map(row=>row.kind) : []
+     });
     if (method === 'GET' && action === 'preview') return binary(res, get('SELECT preview FROM assets WHERE id=?', assetId).preview, 'image/jpeg');
     if (method === 'POST' && action === 'report') {
       requireUser(user);
@@ -305,6 +355,7 @@ async function handler(req, res) {
     }
     if (method === 'POST' && action === 'checkout') {
       requireUser(user);
+      if (!['public','unlisted'].includes(asset.visibility)) fail(409, 'Publish this photo first.');
       if (!secret) fail(503, 'Paystack sandbox is awaiting configuration.');
       if (user.id === asset.owner) fail(400, 'Choose an asset from another creator.');
       attempt('checkout:' + user.id, 20);
@@ -327,12 +378,12 @@ async function handler(req, res) {
     const { fingerprint } = parse(await body(req));
     if (typeof fingerprint !== 'string' || !/^[0-9a-f]{64}$/.test(fingerprint)) fail(400, 'Invalid SHA-256 fingerprint.');
     return send(res, all(`SELECT ${metadata} FROM assets a JOIN users u ON u.id=a.owner
-      WHERE a.hash=? AND a.hidden=0 AND a.owner<>? ORDER BY a.created DESC LIMIT 60`, fingerprint, user.id));
+      WHERE a.hash=? AND a.hidden=0 AND a.visibility='public' AND a.owner<>? ORDER BY a.created DESC LIMIT 60`, fingerprint, user.id));
   }
   if (method === 'GET' && path === '/api/library') {
     requireUser(user);
     return send(res, {
-      vault: all('SELECT id,title,created,hidden FROM assets WHERE owner=? ORDER BY created DESC', user.id),
+      vault: all('SELECT id,title,created,hidden,visibility FROM assets WHERE owner=? ORDER BY created DESC', user.id),
       purchases: all('SELECT o.id,o.kind,o.terms,o.amount,o.paid,a.title,a.hidden FROM orders o JOIN assets a ON a.id=o.asset WHERE o.buyer=? ORDER BY o.rowid DESC LIMIT 100', user.id),
       earnings: all('SELECT l.purchase,l.amount,o.paid,a.title FROM ledger l JOIN orders o ON o.id=l.purchase JOIN assets a ON a.id=o.asset WHERE l.user=? ORDER BY o.paid DESC', user.id)
     });
