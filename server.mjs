@@ -23,6 +23,11 @@ if (!db.prepare('PRAGMA table_info(users)').all().some(column => column.name ===
   db.exec("ALTER TABLE users ADD COLUMN kind TEXT NOT NULL DEFAULT 'personal' CHECK(kind IN ('personal','business'))");
 }
 db.exec('CREATE INDEX IF NOT EXISTS assets_hash_visibility ON assets(hash,hidden)');
+db.exec(`
+  CREATE TABLE IF NOT EXISTS profiles(user_id TEXT PRIMARY KEY REFERENCES users(id), bio TEXT NOT NULL);
+  CREATE TABLE IF NOT EXISTS follows(follower TEXT REFERENCES users(id), creator TEXT REFERENCES users(id), PRIMARY KEY(follower, creator));
+  CREATE INDEX IF NOT EXISTS follows_creator ON follows(creator);
+`);
 const get = (sql, ...args) => db.prepare(sql).get(...args);
 const all = (sql, ...args) => db.prepare(sql).all(...args);
 const run = (sql, ...args) => db.prepare(sql).run(...args);
@@ -39,10 +44,23 @@ const terms = {
 const metadata = 'a.id,a.owner,a.title,a.description,a.hash,a.personal,a.commercial,a.created,u.name';
 const fail = (status, message) => { throw Object.assign(Error(message), { status }); };
 const requireUser = user => user || fail(401, 'Sign in to continue.');
-const requireAdmin = user => {
-  requireUser(user);
-  if (user.id !== process.env.ADMIN_USER_ID) fail(403, 'Moderator access required.');
+const configuredIds = value => new Set((value || '').split(',').map(id => id.trim()).filter(Boolean));
+const staff = {
+  ADMIN: configuredIds(process.env.ADMIN_USER_IDS || process.env.ADMIN_USER_ID),
+  MODERATOR: configuredIds(process.env.MODERATOR_USER_IDS),
+  FINANCE_ADMIN: configuredIds(process.env.FINANCE_ADMIN_USER_IDS)
 };
+function rolesFor(user) {
+  if (!user) return [];
+  const roles = ['CREATOR', 'BUYER'];
+  if (user.kind === 'business') roles.push('BUSINESS');
+  for (const [role, members] of Object.entries(staff)) if (members.has(user.id)) roles.push(role);
+  return roles;
+}
+function requireRole(user, ...allowed) {
+  requireUser(user);
+  if (!rolesFor(user).some(role => allowed.includes(role))) fail(403, 'You do not have access to this area.');
+}
 const limit = 8 * 1024 * 1024;
 const attempts = new Map();
 const attempt = (key, max) => {
@@ -139,14 +157,14 @@ async function handler(req, res) {
   }
 
   if (method === 'POST' && req.headers.origin !== origin) fail(403, 'Invalid request origin.');
-  if (path === '/api/session' && method === 'GET') return send(res, { user: user || null, checkout: !!secret, admin: !!user && user.id === process.env.ADMIN_USER_ID });
+  if (path === '/api/session' && method === 'GET') return send(res, { user: user || null, checkout: !!secret, roles: rolesFor(user) });
   if (['/api/register', '/api/login'].includes(path) && method === 'POST') {
     attempt('auth:' + req.socket.remoteAddress, 25);
     const data = parse(await body(req));
     const email = field(data.email, 254).toLowerCase();
     const password = data.password;
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || typeof password !== 'string' || password.length < 12 || password.length > 128)
-      fail(400, 'Enter a valid email and a password of 12–128 characters.');
+      fail(400, 'Enter a valid email and a password of 12â€“128 characters.');
     let account = get('SELECT * FROM users WHERE email=?', email);
     if (path.endsWith('register')) {
       const name = field(data.name, 60);
@@ -174,6 +192,64 @@ async function handler(req, res) {
     return send(res, {});
   }
 
+  if (path === '/api/profile' && method === 'POST') {
+    requireUser(user);
+    const data = parse(await body(req));
+    const name = field(data.name, 60);
+    const bio = field(data.bio, 500);
+    if (!name) fail(400, 'Enter a display name.');
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      run('UPDATE users SET name=? WHERE id=?', name, user.id);
+      run('INSERT INTO profiles VALUES(?,?) ON CONFLICT(user_id) DO UPDATE SET bio=excluded.bio', user.id, bio);
+      db.exec('COMMIT');
+    } catch (error) { db.exec('ROLLBACK'); throw error; }
+    return send(res, { name, bio });
+  }
+  if (path === '/api/creators' && method === 'GET') {
+    return send(res, all(`SELECT u.id,u.name,p.bio,COUNT(a.id) AS assets FROM users u
+      JOIN assets a ON a.owner=u.id AND a.hidden=0 LEFT JOIN profiles p ON p.user_id=u.id
+      GROUP BY u.id ORDER BY MAX(a.created) DESC LIMIT 60`));
+  }
+  const creatorPath = /^\/api\/creators\/([a-f0-9]{32})(?:\/(follow))?$/.exec(path);
+  if (creatorPath) {
+    const [, creatorId, action] = creatorPath;
+    const profile = get(`SELECT u.id,u.name,p.bio FROM users u LEFT JOIN profiles p ON p.user_id=u.id
+      WHERE u.id=? AND (u.id=? OR EXISTS(SELECT 1 FROM assets a WHERE a.owner=u.id AND a.hidden=0))`, creatorId, user?.id ?? null);
+    if (!profile) fail(404, 'Creator unavailable.');
+    if (!action && method === 'GET') return send(res, {
+      ...profile,
+      following: !!user && !!get('SELECT 1 FROM follows WHERE follower=? AND creator=?', user.id, creatorId)
+    });
+    if (action === 'follow' && method === 'POST') {
+      requireRole(user, 'BUYER');
+      attempt('follow:' + user.id, 60);
+      if (user.id === creatorId) fail(400, 'You cannot follow your own profile.');
+      const { following } = parse(await body(req));
+      if (typeof following !== 'boolean') fail(400, 'Choose whether to follow.');
+      if (following) run('INSERT OR IGNORE INTO follows VALUES(?,?)', user.id, creatorId);
+      else run('DELETE FROM follows WHERE follower=? AND creator=?', user.id, creatorId);
+      return send(res, { following });
+    }
+  }
+  if (path === '/api/feed' && method === 'GET') {
+    requireRole(user, 'BUYER');
+    return send(res, all(`SELECT ${metadata} FROM assets a JOIN users u ON u.id=a.owner
+      JOIN follows f ON f.creator=a.owner WHERE f.follower=? AND a.hidden=0 ORDER BY a.created DESC LIMIT 60`, user.id));
+  }
+  if (path === '/api/admin/overview' && method === 'GET') {
+    requireRole(user, 'ADMIN');
+    return send(res, {
+      accounts: get('SELECT COUNT(*) AS total FROM users').total,
+      published: get('SELECT COUNT(*) AS total FROM assets WHERE hidden=0').total,
+      openReports: get('SELECT COUNT(*) AS total FROM reports WHERE resolved=0').total
+    });
+  }
+  if (path === '/api/finance/commissions' && method === 'GET') {
+    requireRole(user, 'FINANCE_ADMIN', 'ADMIN');
+    return send(res, all(`SELECT l.purchase,l.amount,o.paid FROM ledger l JOIN orders o ON o.id=l.purchase
+      WHERE l.account='platform_commission' ORDER BY o.paid DESC LIMIT 100`));
+  }
   if (method === 'GET' && path === '/api/assets') {
     const creator = url.searchParams.get('creator');
     const query = field(url.searchParams.get('q'), 100);
@@ -281,11 +357,11 @@ async function handler(req, res) {
     fail(403, 'This purchase does not authorize that action.');
   }
   if (path === '/api/moderation' && method === 'GET') {
-    requireAdmin(user);
+    requireRole(user, 'ADMIN', 'MODERATOR');
     return send(res, all('SELECT r.id,r.asset,r.reason,r.resolved,a.title FROM reports r JOIN assets a ON a.id=r.asset ORDER BY r.rowid DESC LIMIT 100'));
   }
   if (path === '/api/moderation' && method === 'POST') {
-    requireAdmin(user);
+    requireRole(user, 'ADMIN', 'MODERATOR');
     const data = parse(await body(req));
     const report = get('SELECT * FROM reports WHERE id=? AND resolved=0', data.id);
     if (!report || !['hide','dismiss'].includes(data.action)) fail(400, 'Invalid moderation action.');
