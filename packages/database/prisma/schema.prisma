@@ -1,0 +1,117 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum AccountKind {
+  personal
+  business
+}
+
+model User {
+  id        String      @id
+  email     String      @unique
+  name      String
+  password  String
+  kind      AccountKind @default(personal)
+  sessions  Session[]
+  assets    Asset[]
+  purchases Order[]
+  ledger    Ledger[]
+  reports   Report[]
+  actions   Moderation[]
+
+  @@map("users")
+}
+
+model Session {
+  id      String @id
+  userId  String @map("user")
+  expires BigInt
+  user    User   @relation(fields: [userId], references: [id])
+
+  @@index([expires])
+  @@map("sessions")
+}
+
+model Asset {
+  id          String   @id
+  ownerId     String   @map("owner")
+  title       String
+  description String
+  hash        String
+  format      String
+  original    Bytes
+  preview     Bytes
+  personal    Int
+  commercial  Int
+  created     DateTime
+  hidden      Boolean  @default(false)
+  owner       User     @relation(fields: [ownerId], references: [id])
+  orders      Order[]
+  reports     Report[]
+
+  @@unique([ownerId, hash])
+  @@index([hash, hidden])
+  @@map("assets")
+}
+
+model Order {
+  id      String    @id
+  buyerId String    @map("buyer")
+  assetId String    @map("asset")
+  kind    String
+  terms   String
+  amount  Int
+  fee     Int
+  payment String?   @unique
+  paid    DateTime?
+  buyer   User      @relation(fields: [buyerId], references: [id])
+  asset   Asset     @relation(fields: [assetId], references: [id])
+  ledger  Ledger[]
+
+  @@index([buyerId])
+  @@map("orders")
+}
+
+model Ledger {
+  purchaseId String @map("purchase")
+  account    String
+  userId     String? @map("user")
+  amount     Int
+  order      Order   @relation(fields: [purchaseId], references: [id])
+  user       User?   @relation(fields: [userId], references: [id])
+
+  @@id([purchaseId, account])
+  @@index([userId])
+  @@map("ledger")
+}
+
+model Report {
+  id         String @id
+  assetId    String @map("asset")
+  reporterId String @map("reporter")
+  reason     String
+  resolved   Boolean @default(false)
+  asset      Asset @relation(fields: [assetId], references: [id])
+  reporter   User @relation(fields: [reporterId], references: [id])
+  actions    Moderation[]
+
+  @@map("reports")
+}
+
+model Moderation {
+  id       String   @id
+  reportId String   @map("report")
+  actorId  String   @map("actor")
+  action   String
+  created  DateTime
+  report   Report   @relation(fields: [reportId], references: [id])
+  actor    User     @relation(fields: [actorId], references: [id])
+
+  @@map("moderation")
+}
