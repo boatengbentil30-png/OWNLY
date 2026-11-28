@@ -57,7 +57,7 @@ globalThis.fetch = async (url, options) => {
     await new Promise(resolve => setTimeout(resolve,100));
   }
   async function account(name, kind = 'personal') {
-    const response = await request('/api/register',{json:{name,kind,email:name+'@example.test',password:'Long fictional passphrase'}});
+    const response = await request('/api/register',{json:{name,kind,role:'ADMIN',roles:['ADMIN','MODERATOR','FINANCE_ADMIN'],email:name+'@example.test',password:'Long fictional passphrase'}});
     assert.equal(response.status,200);
     return response.headers.get('set-cookie').split(';')[0];
   }
@@ -74,6 +74,26 @@ globalThis.fetch = async (url, options) => {
   const {id} = await published.json();
   assert.equal((await request(upload,{cookie:creator,raw:photo})).status,409);
   const asset = '/api/assets/' + id;
+  const creatorIdentity = (await (await request('/api/session',{cookie:creator})).json()).user.id;
+  const buyerSession = await (await request('/api/session',{cookie:buyer})).json();
+  assert.deepEqual(buyerSession.roles,['CREATOR','BUYER','BUSINESS']);
+  assert.equal((await request('/api/admin/overview',{cookie:buyer})).status,403);
+  assert.equal((await request('/api/finance/commissions',{cookie:buyer})).status,403);
+  const profileEdit = await request('/api/profile',{cookie:creator,json:{name:'Creator profile',bio:'Original photography',role:'ADMIN'}});
+  assert.equal(profileEdit.status,200);
+  const profile = await (await request('/api/creators/'+creatorIdentity)).json();
+  assert.equal(profile.bio,'Original photography');
+  assert.equal(profile.email,undefined);
+  assert.deepEqual((await (await request('/api/session',{cookie:creator})).json()).roles,['CREATOR','BUYER']);
+  const feed = async () => (await (await request('/api/feed',{cookie:buyer})).json()).map(post=>post.id);
+  assert.deepEqual(await feed(),[]);
+  const follow = following => request('/api/creators/'+creatorIdentity+'/follow',{cookie:buyer,json:{following}});
+  assert.equal((await follow(true)).status,200);
+  assert.equal((await follow(true)).status,200);
+  assert.deepEqual(await feed(),[id]);
+  assert.equal((await follow(false)).status,200);
+  assert.deepEqual(await feed(),[]);
+
   const passport = await (await request(asset)).json();
   assert.equal(passport.hash,createHash('sha256').update(photo).digest('hex'));
   assert.equal(passport.claim,'Claim registered');
